@@ -2,7 +2,10 @@
 """Claude.ai CLI — saved tokens + Firefox fallback. Multi-account with rate-limit auto-switch.
 
 Setup: python claude.py --save-all
-Usage:  python claude.py -m claude-haiku-3-5 "prompt"
+Usage:  python claude.py "prompt"
+        python claude.py --brief "prompt"
+        python claude.py --list-models
+        python claude.py -o /tmp/out.md "prompt"
 """
 
 import os, sys, json, time, argparse, sqlite3, shutil, uuid
@@ -81,7 +84,58 @@ def list_accounts():
     for l,a in accts.items(): print(f"  {l:<15} {a.get('name','?')[:44]:<45} {'←' if l==d else ''}")
     return list(accts.keys())
 
-def claude_chat(prompt, model="claude-sonnet-4", conv=None, auth=None):
+def discover_models(auth):
+    """Probe which model names the API accepts. Returns list of working model names."""
+    import httpx
+    oid = auth["org_id"]; cks = auth["cookie_string"]
+    h = {"cookie":cks,"user-agent":UA,"content-type":"application/json","origin":BASE,"referer":f"{BASE}/"}
+    
+    # Create temp conversation for probing
+    r = httpx.post(f"{BASE}/api/organizations/{oid}/chat_conversations",
+        headers={**h,"accept":"application/json"},
+        json={"uuid":str(uuid.uuid4()),"name":"model-probe"},timeout=15)
+    if r.status_code not in (200,201): return []
+    cuuid = r.json()["uuid"]
+    
+    # Probe known model names
+    candidates = [
+        "claude-sonnet-4", "claude-opus-4", "claude-haiku-3-5",
+        "claude-sonnet-4-5", "claude-sonnet-4-20250514",
+        "claude-4-sonnet", "claude-4-opus", "claude-4-haiku",
+        "claude-3.5-sonnet", "claude-3-opus", "claude-3.5-haiku",
+    ]
+    working = []
+    h2 = {**h,"accept":"text/event-stream"}
+    
+    # Test no-model first (always works)
+    r = httpx.post(f"{BASE}/api/organizations/{oid}/chat_conversations/{cuuid}/completion",
+        headers=h2,json={"prompt":"hi","timezone":"Asia/Hong_Kong"},timeout=15)
+    if r.status_code == 200:
+        # Try to figure out what model served us
+        text = ""
+        for line in r.iter_lines():
+            if line and line.startswith("data: "):
+                try:
+                    d = json.loads(line[6:].strip())
+                    if d.get("type")=="completion": text += d.get("completion","")
+                    if d.get("model"): working.append(f"default: {d['model']}")
+                except: pass
+        if text and not any("default:" in w for w in working):
+            working.append("default (auto)")
+    else:
+        working.append("default (auto)")
+    
+    for model in candidates:
+        try:
+            r2 = httpx.post(f"{BASE}/api/organizations/{oid}/chat_conversations/{cuuid}/completion",
+                headers=h2,json={"prompt":"hi","timezone":"Asia/Hong_Kong","model":model},timeout=15)
+            if r2.status_code == 200:
+                working.append(model)
+        except:
+            pass
+    return working
+
+def claude_chat(prompt, model=None, conv=None, auth=None):
     import httpx
     oid = auth["org_id"]; cks = auth["cookie_string"]
     h = {"cookie":cks,"user-agent":UA,"content-type":"application/json","origin":BASE,"referer":f"{BASE}/"}
@@ -94,10 +148,27 @@ def claude_chat(prompt, model="claude-sonnet-4", conv=None, auth=None):
         cuuid = r.json()["uuid"]
     log("[CLAUDE:LOADING]")
     h2 = {**h,"accept":"text/event-stream"}
+    body = {"prompt":prompt,"timezone":"Asia/Hong_Kong"}
+    if model: body["model"] = model
     r = httpx.post(f"{BASE}/api/organizations/{oid}/chat_conversations/{cuuid}/completion",
-        headers=h2,json={"prompt":prompt,"timezone":"Asia/Hong_Kong","model":model},timeout=300)
-    if r.status_code == 403: raise Exception("auth-expired")
-    if r.status_code == 429 or "rate limit" in r.text.lower(): raise Exception("rate-limit")
+        headers=h2,json=body,timeout=300)
+    if r.status_code == 403:
+        # Could be auth-expired or model_not_available
+        try:
+            err = r.json().get("error", {})
+            if err.get("details", {}).get("error_code") == "model_not_available" and model:
+                # Retry without model parameter
+                body.pop("model", None)
+                r = httpx.post(f"{BASE}/api/organizations/{oid}/chat_conversations/{cuuid}/completion",
+                    headers=h2,json=body,timeout=300)
+                if r.status_code == 200: pass  # fall through to parsing
+                else: raise Exception("auth-expired")
+            else:
+                raise Exception("auth-expired")
+        except (json.JSONDecodeError, KeyError):
+            raise Exception("auth-expired")
+    if r.status_code == 429:
+        raise Exception("rate-limit")
     if r.status_code != 200: raise Exception(f"API {r.status_code}")
     t = ""
     for line in r.iter_lines():
@@ -121,9 +192,11 @@ def main():
     global _Q
     p = argparse.ArgumentParser()
     p.add_argument("prompt",nargs="*"); p.add_argument("-p","--prompt-flag")
-    p.add_argument("-m","--model",default="claude-sonnet-4")
+    p.add_argument("-m","--model",default=None)
     p.add_argument("-c","--conversation"); p.add_argument("--new",action="store_true")
     p.add_argument("-o","--output"); p.add_argument("--json",action="store_true")
+    p.add_argument("--brief",action="store_true",help="Prepend 'Be concise.' to prompt")
+    p.add_argument("--list-models",action="store_true",help="Probe available models and exit")
     p.add_argument("-q","--quiet",action="store_true")
     p.add_argument("--accounts",action="store_true")
     p.add_argument("--account",help="Account label")
@@ -151,6 +224,12 @@ def main():
     
     prompt = args.prompt_flag or (" ".join(args.prompt) if args.prompt else None)
     if not prompt and not sys.stdin.isatty(): prompt = sys.stdin.read().strip()
+    
+    # Handle --list-models (needs prompt only for auth init)
+    if args.list_models:
+        if not prompt:
+            prompt = "hi"  # dummy prompt to trigger auth loading
+    
     if not prompt: p.print_help(); sys.exit(1)
     
     # Load accounts — fall back to scanning profiles if saved tokens fail
@@ -166,6 +245,15 @@ def main():
     
     label = args.account or list(accts.keys())[0]
     if label not in accts: fail("no-auth",f"'{label}' not found")
+    
+    # --list-models: probe and exit
+    if args.list_models:
+        models = discover_models(accts[label])
+        print(json.dumps({"ok":True,"models":models},ensure_ascii=False))
+        return
+    
+    if args.brief and not prompt.startswith("Be concise"):
+        prompt = "Be concise. " + prompt
     
     rl = DIR/"rate_limits.json"
     cd = json.loads(rl.read_text()) if rl.exists() else {}
